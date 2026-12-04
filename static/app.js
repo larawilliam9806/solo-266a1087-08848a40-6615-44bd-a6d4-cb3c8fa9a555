@@ -81,8 +81,14 @@ function hideFeedback(el) {
 function renderState(s) {
   $("stat-site-req").textContent = fmtInt(s.site.requests);
   $("stat-site-5xx").textContent = fmtInt(s.site["5xx"]);
+  $("stat-site-req-eff").textContent = fmtInt(s.site.effective_requests);
+  $("stat-site-5xx-eff").textContent = fmtInt(s.site.effective_5xx);
   const rate = s.site.requests > 0 ? (s.site["5xx"] / s.site.requests) * 100 : 0;
-  $("stat-5xx-rate").textContent = `${rate.toFixed(2)}%`;
+  const rateEff =
+    s.site.effective_requests > 0
+      ? (s.site.effective_5xx / s.site.effective_requests) * 100
+      : 0;
+  $("stat-5xx-rate").textContent = `${rateEff.toFixed(2)}% / ${rate.toFixed(2)}%`;
   $("stat-roster-size").textContent = String(s.roster_size);
   $("stat-gen").textContent = `gen ${s.roster_generation}`;
 
@@ -90,7 +96,7 @@ function renderState(s) {
   const tbody = $("roster-tbody");
   if (!s.roster.length) {
     tbody.innerHTML =
-      '<tr><td colspan="6" class="empty">名单为空：所有上报路径都归入 <code>__other__</code></td></tr>';
+      '<tr><td colspan="8" class="empty">名单为空：所有上报路径都归入 <code>__other__</code></td></tr>';
   } else {
     tbody.innerHTML = s.roster
       .map((entry, idx) => {
@@ -100,17 +106,32 @@ function renderState(s) {
         const note = fresh
           ? '<span class="tag-new">本次新序列，从零开始</span>'
           : '<span class="tag-continue">延续旧序列，计数累加</span>';
+        const effChanged =
+          entry.effective_requests !== entry.requests ||
+          entry.effective_5xx !== entry["5xx"];
         return `<tr>
           <td class="num">${idx + 1}</td>
           <td class="route-cell" title="${escapeAttr(entry.path)}">${escapeHtml(entry.path)}</td>
           <td><span class="seq-tag ${fresh ? "new" : ""}">#${entry.seq}</span></td>
           <td class="num">${fmtInt(entry.requests)}</td>
           <td class="num">${fmtInt(entry["5xx"])}</td>
+          <td class="num ${effChanged ? "eff-changed" : ""}">${fmtInt(entry.effective_requests)}</td>
+          <td class="num ${effChanged ? "eff-changed" : ""}">${fmtInt(entry.effective_5xx)}</td>
           <td>${note}</td>
         </tr>`;
       })
       .join("");
   }
+
+  // Permanent __other__ bucket line (received vs effective).
+  const o = s.other;
+  $("other-line").innerHTML =
+    `<code>__other__</code> 桶（名单外全部路径）：累计接收 ` +
+    `<strong>${fmtInt(o.requests)}</strong> 请求 / <strong>${fmtInt(o["5xx"])}</strong> 5xx；` +
+    `有效 <strong>${fmtInt(o.effective_requests)}</strong> / ` +
+    `<strong>${fmtInt(o.effective_5xx)}</strong>`;
+
+  renderVoidPanel(s);
 
   // Roster textarea mirror (only when the user is not editing it)
   const input = $("roster-input");
@@ -119,6 +140,128 @@ function renderState(s) {
     input.value = s.roster.map((e) => e.path).join("\n");
   }
 }
+
+/* ----------------------------- void panel ----------------------------- */
+
+function renderVoidPanel(s) {
+  const v = s.void || {};
+  $("void-retention").textContent = String(v.retention ?? "–");
+  const windowText =
+    v.retained > 0
+      ? `可作废窗口 #${v.oldest_retained_id} ~ #${v.newest_retained_id}`
+      : "当前没有可作废的留存批次";
+  $("void-stats").innerHTML =
+    `本进程成功批次 <strong>${fmtInt(s.ledger.batches)}</strong> 个；` +
+    `留存作废明细 <strong>${fmtInt(v.retained)}</strong> / ${fmtInt(v.retention)} 个（${escapeHtml(windowText)}）；` +
+    `已作废 <strong>${fmtInt(v.voided_batches)}</strong> 批，累计扣减 ` +
+    `<strong>${fmtInt(v.voided_requests)}</strong> 请求 / <strong>${fmtInt(v.voided_5xx)}</strong> 5xx。`;
+
+  const tbody = $("batch-tbody");
+  const batches = s.batches || [];
+  if (!batches.length) {
+    tbody.innerHTML =
+      '<tr><td colspan="7" class="empty">暂无批次：先在上方「①」上报几批数据</td></tr>';
+    return;
+  }
+  tbody.innerHTML = batches
+    .map((b) => {
+      const time = (b.booked_at || "").replace("T", " ").replace(/\..*$/, "");
+      const attr = (b.attribution || [])
+        .map(
+          (a) =>
+            `${a.bucket === "other" ? "__other__" : a.path}#${a.seq} +${a.requests}/${a["5xx"]}`
+        )
+        .join("；");
+      const status = b.voided
+        ? `<span class="tag-voided">已作废</span>`
+        : `<span class="tag-live">有效</span>`;
+      return `<tr>
+        <td><span class="batch-id">#${b.id}</span></td>
+        <td class="num">${escapeHtml(time)}</td>
+        <td class="num">${fmtInt(b.events)}</td>
+        <td class="num">gen ${b.generation}</td>
+        <td class="attr-cell" title="${escapeAttr(attr)}">${escapeHtml(attr)}</td>
+        <td>${status}</td>
+        <td><button class="btn btn-ghost btn-pick" data-pick="${b.id}" ${b.voided ? "disabled" : ""}>选入</button></td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function parseVoidIdsInput() {
+  const raw = $("void-ids").value;
+  const ids = [];
+  const seen = new Set();
+  for (const token of raw.split(/[^0-9]+/)) {
+    if (!token) continue;
+    const n = Number(token);
+    if (Number.isInteger(n) && n >= 1 && !seen.has(n)) {
+      seen.add(n);
+      ids.push(n);
+    }
+  }
+  return ids;
+}
+
+$("void-submit").addEventListener("click", async () => {
+  const ids = parseVoidIdsInput();
+  if (!ids.length) {
+    toast("请先输入至少一个批次号（正整数）", true);
+    return;
+  }
+  const btn = $("void-submit");
+  btn.disabled = true;
+  try {
+    const { status, data } = await api("/api/void", {
+      method: "POST",
+      body: { batch_ids: ids },
+    });
+    if (status === 200 && data.ok) {
+      const parts = [];
+      if (data.voided.length) {
+        parts.push(
+          `已作废批次 ${data.voided.map((i) => `#${i}`).join(" ")}，` +
+            `本组扣减 ${data.deducted.requests} 请求 / ${data.deducted["5xx"]} 5xx（按当初入账归属，整组同时生效）。`
+        );
+      }
+      if (data.already_voided.length) {
+        parts.push(
+          `批次 ${data.already_voided.map((i) => `#${i}`).join(" ")} 此前已作废，未重复扣减。`
+        );
+      }
+      parts.push(
+        `当前全站有效：${fmtInt(data.site.effective_requests)} 请求 / ` +
+          `${fmtInt(data.site.effective_5xx)} 5xx（接收量 ${fmtInt(data.site.requests)} / ` +
+          `${fmtInt(data.site["5xx"])} 不变）。`
+      );
+      showFeedback($("void-feedback"), "ok", parts.join("\n"));
+      toast("作废已生效");
+      refreshState();
+    } else {
+      showFeedback(
+        $("void-feedback"),
+        "err",
+        `整组拒绝（未扣减任何计数）：\n${data.error || `HTTP ${status}`}`
+      );
+      toast("作废被整组拒绝", true);
+      refreshState();
+    }
+  } catch (err) {
+    showFeedback($("void-feedback"), "err", `请求失败：${err}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("batch-tbody").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-pick]");
+  if (!btn) return;
+  const id = Number(btn.dataset.pick);
+  const ids = parseVoidIdsInput();
+  if (!ids.includes(id)) ids.push(id);
+  $("void-ids").value = ids.join(", ");
+  $("void-ids").focus();
+});
 
 async function refreshState() {
   try {
@@ -217,7 +360,8 @@ $("build-submit").addEventListener("click", async () => {
 
 function showReportSuccess(data, prefix) {
   const lines = [
-    `${prefix}；按 gen ${data.roster_generation} 的同一份名单入账。`,
+    `${prefix}；回执批次号 #${data.batch_id}（误报作废请用此编号）；` +
+      `按 gen ${data.roster_generation} 的同一份名单入账。`,
     "入账明细（本批增量）：",
     ...data.attribution.map(
       (a) =>
@@ -410,14 +554,16 @@ function renderScrapeResult(result, options = {}) {
     `快照 ${escapeHtml(result.snapshot_id || "?")} · 名单代次 ` +
     `<strong>${p.roster_generation ?? result.roster_generation_header ?? "?"}</strong> · ` +
     `名单 ${p.roster_size ?? "?"} 条<br>` +
-    `本份快照全站：<strong>${fmtInt(p.site_requests)}</strong> 请求 / ` +
-    `<strong>${fmtInt(p.site_5xx)}</strong> 5xx`;
+    `本份快照全站（同一时点）：接收 <strong>${fmtInt(p.site_requests)}</strong> 请求 / ` +
+    `<strong>${fmtInt(p.site_5xx)}</strong> 5xx；` +
+    `有效 <strong>${fmtInt(p.site_requests_effective)}</strong> / ` +
+    `<strong>${fmtInt(p.site_5xx_effective)}</strong>`;
 
   const routes = p.routes || [];
   if (routes.length) {
     $("scrape-routes").innerHTML =
       `<table class="snap-routes"><thead><tr>
-        <th>route / seq</th><th>requests</th><th>5xx</th>
+        <th>route / seq</th><th>requests</th><th>有效</th><th>5xx</th><th>有效 5xx</th>
       </tr></thead><tbody>` +
       routes
         .map(
@@ -426,7 +572,9 @@ function renderScrapeResult(result, options = {}) {
               ${escapeHtml(r.route)} <span class="seq-tag">#${r.route_seq}</span>
             </td>
             <td>${fmtInt(r.requests)}</td>
+            <td>${fmtInt(r.effective_requests)}</td>
             <td>${fmtInt(r["5xx"])}</td>
+            <td>${fmtInt(r.effective_5xx)}</td>
           </tr>`
         )
         .join("") +

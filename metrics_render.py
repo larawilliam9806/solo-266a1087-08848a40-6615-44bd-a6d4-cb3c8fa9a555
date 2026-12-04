@@ -67,6 +67,21 @@ def render_metrics(snapshot: Snapshot) -> bytes:
         "counter",
         [([], snap.site_5xx)],
     )
+    append_family(
+        lines,
+        "gateway_site_requests_effective",
+        "全站有效请求数：接收量减去已作废批次的扣减（作废只扣一次，"
+        "批次过期后扣减继续生效）。供事故复盘。",
+        "gauge",
+        [([], snap.site_effective_requests)],
+    )
+    append_family(
+        lines,
+        "gateway_site_5xx_effective",
+        "全站有效 5xx 请求数：接收量减去已作废批次的扣减。供事故复盘。",
+        "gauge",
+        [([], snap.site_effective_5xx)],
+    )
 
     route_request_samples: list[tuple[list[tuple[str, str]], int]] = []
     route_5xx_samples: list[tuple[list[tuple[str, str]], int]] = []
@@ -94,6 +109,35 @@ def render_metrics(snapshot: Snapshot) -> bytes:
         "明细路径累计 5xx 请求数，标签同 gateway_route_requests_total。",
         "counter",
         route_5xx_samples,
+    )
+
+    # Effective (gross minus voided) views of the CURRENT roster + __other__,
+    # exported as gauges for incident review.  Retired series keep their void
+    # ledgers internally but, like their counters, are not exported.
+    route_eff_request_samples: list[tuple[list[tuple[str, str]], int]] = []
+    route_eff_5xx_samples: list[tuple[list[tuple[str, str]], int]] = []
+    for point in snap.routes:
+        labels = [("route", point.path), ("route_seq", str(point.seq))]
+        route_eff_request_samples.append((labels, point.effective_requests))
+        route_eff_5xx_samples.append((labels, point.effective_5xx))
+    route_eff_request_samples.append((other_labels, snap.other_effective_requests))
+    route_eff_5xx_samples.append((other_labels, snap.other_effective_5xx))
+
+    append_family(
+        lines,
+        "gateway_route_requests_effective",
+        "当前名单路径（含 __other__）的有效请求数：接收量减去已作废批次"
+        "按当初入账归属的扣减。供事故复盘。",
+        "gauge",
+        route_eff_request_samples,
+    )
+    append_family(
+        lines,
+        "gateway_route_5xx_effective",
+        "当前名单路径（含 __other__）的有效 5xx 请求数，标签同 "
+        "gateway_route_requests_effective。供事故复盘。",
+        "gauge",
+        route_eff_5xx_samples,
     )
 
     append_family(

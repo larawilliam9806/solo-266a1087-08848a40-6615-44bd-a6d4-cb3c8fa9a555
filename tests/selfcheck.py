@@ -5,6 +5,12 @@ Runs against a LIVE server (default http://127.0.0.1:8000) over real HTTP,
 including the server-side real /metrics scraper.  Standard library only;
 uses prometheus_client's parser when it is importable for extra checks.
 
+Covers the void feature: batch ids in report receipts, group void with
+original-attribution deduction, idempotent re-void, whole-group rejection
+(unknown / expired / malformed ids), remove+re-add seq isolation, batch
+expiry past the 1000-batch retention window (deductions persist), and
+concurrent report+roster+void+scrape atomicity (parity invariants).
+
 Usage:
     python3 tests/selfcheck.py [--base-url http://127.0.0.1:8000]
 
@@ -104,6 +110,18 @@ def find_sample(samples, name, **labels):
     return None
 
 
+def metric_value(text, name, labels=None):
+    """Extract one sample value from an exposition body (regex fallback)."""
+    pattern = re.escape(name)
+    if labels:
+        lbl = ",".join(f'{k}="{v}"' for k, v in labels.items())
+        pattern += r"\{" + re.escape(lbl).replace(r"\=", "=") + r"\}\s+(\d+(?:\.\d+)?)"
+    else:
+        pattern += r"\s+(\d+(?:\.\d+)?)"
+    match = re.search(r"^" + pattern + r"\s*$", text, re.MULTILINE)
+    return float(match.group(1)) if match else None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default=os.environ.get("BASE_URL", "http://127.0.0.1:8000"))
@@ -165,6 +183,10 @@ def main() -> int:
     ]
     status, data, _, _ = cli.post("/api/report", {"events": b1})
     check("batch1 accepted 5", status == 200 and data.get("accepted") == 5, str(data)[:300])
+    check("receipt carries integer batch_id",
+          isinstance(data.get("batch_id"), int) and data["batch_id"] >= 1,
+          str(data.get("batch_id")))
+    b1_id = data["batch_id"]
     check("batch1 booked at gen1 (same roster)", data.get("roster_generation") == gen1,
           f"got {data.get('roster_generation')}")
     attr = {(a["path"], a["seq"]): a for a in data["attribution"]}
@@ -195,7 +217,22 @@ def main() -> int:
     b2 = [{"path": A, "status": 502}, {"path": B, "status": 200}, {"path": X, "status": 500}]
     status, data, _, _ = cli.post("/api/report", b2)  # bare array accepted
     check("bare-array batch accepted", status == 200 and data.get("accepted") == 3, str(data)[:200])
+    check("batch ids increment by 1", data.get("batch_id") == b1_id + 1,
+          f"b1={b1_id} b2={data.get('batch_id')}")
     _, st, _, _ = cli.get("/api/state")
+    check("void retention defaults to 1000", st["void"]["retention"] == 1000,
+          str(st["void"]))
+    check("invariant: effective == gross - voided (site/other)",
+          st["site"]["effective_requests"]
+          == st["site"]["requests"] - st["void"]["voided_requests"]
+          and st["site"]["effective_5xx"]
+          == st["site"]["5xx"] - st["void"]["voided_5xx"]
+          and st["other"]["effective_requests"]
+          == st["other"]["requests"] - st["other"]["voided_requests"])
+    check("state lists newest batch as unvoided",
+          st["batches"][0]["id"] == data["batch_id"]
+          and st["batches"][0]["voided"] is False
+          and st["batches"][0]["events"] == 3, str(st["batches"][0])[:200])
     ra = next(e for e in st["roster"] if e["path"] == A)
     rb = next(e for e in st["roster"] if e["path"] == B)
     check("A accumulated to 3/2", (ra["requests"], ra["5xx"]) == (3, 2), str(ra))
@@ -390,6 +427,29 @@ def main() -> int:
     check("HELP/TYPE headers emitted",
           "# TYPE gateway_site_requests_total counter" in metrics_text
           and "# TYPE gateway_route_requests_total counter" in metrics_text)
+    check("effective gauge TYPE lines emitted",
+          "# TYPE gateway_site_requests_effective gauge" in metrics_text
+          and "# TYPE gateway_site_5xx_effective gauge" in metrics_text
+          and "# TYPE gateway_route_requests_effective gauge" in metrics_text
+          and "# TYPE gateway_route_5xx_effective gauge" in metrics_text)
+    # Quiescent point: state and /metrics describe the same ledger.
+    _, stv, _, _ = cli.get("/api/state")
+    voided_req = stv["void"]["voided_requests"]
+    voided_5 = stv["void"]["voided_5xx"]
+    voided_other = stv["other"]["voided_requests"]
+    voided_a2 = next(
+        s for s in stv["ledger"]["series"] if s["seq"] == seq_a2
+    )["voided_requests"]
+    check("site effective gauges == counters - voided",
+          value_line("gateway_site_requests_effective") == final_site_req - voided_req
+          and value_line("gateway_site_5xx_effective") == final_site_5 - voided_5)
+    check("route A effective gauge == counter - series voided",
+          value_line("gateway_route_requests_effective",
+                     {"route": A, "route_seq": str(seq_a2)}) == 1 - voided_a2)
+    check("other effective gauge == counter - voided",
+          value_line("gateway_route_requests_effective",
+                     {"route": "__other__", "route_seq": "0"})
+          == other_expected - voided_other)
 
     if HAVE_PARSER:
         samples = parse_metrics(metrics_text)
@@ -418,6 +478,11 @@ def main() -> int:
           and parsed["site_5xx"] == state_now["site"]["5xx"],
           f"scraped={parsed['site_requests']}/{parsed['site_5xx']} state="
           f"{state_now['site']['requests']}/{state_now['site']['5xx']}")
+    check("scraped effective counts equal state effective",
+          parsed["site_requests_effective"] == state_now["site"]["effective_requests"]
+          and parsed["site_5xx_effective"] == state_now["site"]["effective_5xx"],
+          f"scraped_eff={parsed['site_requests_effective']}/{parsed['site_5xx_effective']} "
+          f"state_eff={state_now['site']['effective_requests']}/{state_now['site']['effective_5xx']}")
     scraped_a = next((r for r in parsed["routes"] if r["route"] == A and r["route_seq"] == seq_a2), None)
     check("scraped roster contains A new seq with paired 5xx",
           scraped_a is not None and scraped_a["requests"] == 1 and scraped_a["5xx"] == 1,
@@ -559,6 +624,381 @@ def main() -> int:
           f"state={st_final['site']['requests']}/{st_final['site']['5xx']}")
 
     # Leave the scraper paused and report.
+    cli.post("/api/scrape/pause")
+
+    # ------------------------------------------------------------------ #
+    print("\n[13] void a group: gross counters kept, effective gauges drop")
+    status, data, _, _ = cli.post("/api/roster", {"paths": [A, C]})
+    check("roster [A, C] for void tests", status == 200 and data.get("ok"), str(data)[:160])
+    seq_a_v = next(e["seq"] for e in data["roster"] if e["path"] == A)
+    seq_c_v = next(e["seq"] for e in data["roster"] if e["path"] == C)
+
+    _, st0, _, _ = cli.get("/api/state")
+    site0, other0, void0 = st0["site"], st0["other"], st0["void"]
+    a0 = next(e for e in st0["roster"] if e["path"] == A)
+    c0 = next(e for e in st0["roster"] if e["path"] == C)
+
+    # v1: A +2 req/+1 5xx, other +1 req ; v2: C +1 req/+1 5xx
+    _, d1, _, _ = cli.post("/api/report", {"events": [
+        {"path": A, "status": 500}, {"path": A, "status": 200},
+        {"path": X, "status": 404}]})
+    v1 = d1["batch_id"]
+    _, d2, _, _ = cli.post("/api/report", {"events": [{"path": C, "status": 503}]})
+    v2 = d2["batch_id"]
+    check("void-test batch ids consecutive", v2 == v1 + 1, f"v1={v1} v2={v2}")
+
+    status, dv, _, _ = cli.post("/api/void", {"batch_ids": [v1, v2]})
+    check("void group 200", status == 200 and dv.get("ok"), f"status={status} {str(dv)[:200]}")
+    check("voided == [v1, v2]", dv.get("voided") == [v1, v2], str(dv.get("voided")))
+    check("already_voided empty on first void", dv.get("already_voided") == [])
+    check("deducted 4 requests / 2 5xx",
+          dv.get("deducted") == {"requests": 4, "5xx": 2}, str(dv.get("deducted")))
+    check("void receipt shows effective site",
+          dv["site"]["effective_requests"] == site0["effective_requests"]
+          and dv["site"]["effective_5xx"] == site0["effective_5xx"], str(dv["site"]))
+
+    _, st1, _, _ = cli.get("/api/state")
+    check("gross site counters UNCHANGED by void (+4 kept)",
+          st1["site"]["requests"] == site0["requests"] + 4
+          and st1["site"]["5xx"] == site0["5xx"] + 2, str(st1["site"]))
+    check("site effective back to pre-booking baseline",
+          st1["site"]["effective_requests"] == site0["effective_requests"]
+          and st1["site"]["effective_5xx"] == site0["effective_5xx"], str(st1["site"]))
+    a1 = next(e for e in st1["roster"] if e["path"] == A)
+    c1 = next(e for e in st1["roster"] if e["path"] == C)
+    check("A gross kept +2/+1, effective back to baseline",
+          (a1["requests"], a1["5xx"]) == (a0["requests"] + 2, a0["5xx"] + 1)
+          and (a1["effective_requests"], a1["effective_5xx"])
+          == (a0["effective_requests"], a0["effective_5xx"]), str(a1))
+    check("C gross kept +1/+1, effective back to baseline",
+          (c1["requests"], c1["5xx"]) == (c0["requests"] + 1, c0["5xx"] + 1)
+          and (c1["effective_requests"], c1["effective_5xx"])
+          == (c0["effective_requests"], c0["effective_5xx"]), str(c1))
+    check("other gross kept +1/0, effective back to baseline",
+          st1["other"]["requests"] == other0["requests"] + 1
+          and st1["other"]["effective_requests"] == other0["effective_requests"],
+          str(st1["other"]))
+    check("void totals: +2 batches, +4 requests, +2 5xx",
+          st1["void"]["voided_batches"] == void0["voided_batches"] + 2
+          and st1["void"]["voided_requests"] == void0["voided_requests"] + 4
+          and st1["void"]["voided_5xx"] == void0["voided_5xx"] + 2, str(st1["void"]))
+    check("batch record marked voided with timestamp",
+          next(b for b in st1["batches"] if b["id"] == v1)["voided"] is True
+          and next(b for b in st1["batches"] if b["id"] == v1)["voided_at"])
+
+    # Idempotency: re-void deducts nothing further.
+    status, dv2, _, _ = cli.post("/api/void", {"batch_ids": [v1]})
+    check("re-void 200 (idempotent)", status == 200 and dv2.get("ok"), f"status={status}")
+    check("re-void: voided empty, already_voided=[v1]",
+          dv2.get("voided") == [] and dv2.get("already_voided") == [v1], str(dv2)[:200])
+    check("re-void deducted 0", dv2.get("deducted") == {"requests": 0, "5xx": 0})
+    _, st1b, _, _ = cli.get("/api/state")
+    check("重复作废只扣一次: effective/void totals unchanged",
+          st1b["site"]["effective_requests"] == st1["site"]["effective_requests"]
+          and st1b["void"]["voided_requests"] == st1["void"]["voided_requests"]
+          and st1b["void"]["voided_batches"] == st1["void"]["voided_batches"])
+
+    # /metrics: counters gross, gauges effective.
+    status, _, mtext1, _ = cli.get("/metrics")
+    check("counter still gross after void",
+          metric_value(mtext1, "gateway_site_requests_total") == site0["requests"] + 4)
+    check("site effective gauge dropped",
+          metric_value(mtext1, "gateway_site_requests_effective")
+          == site0["effective_requests"]
+          and metric_value(mtext1, "gateway_site_5xx_effective")
+          == site0["effective_5xx"])
+    check("route A effective gauge back to baseline",
+          metric_value(mtext1, "gateway_route_requests_effective",
+                       {"route": A, "route_seq": str(seq_a_v)})
+          == a0["effective_requests"])
+    check("route C effective 5xx gauge back to baseline",
+          metric_value(mtext1, "gateway_route_5xx_effective",
+                       {"route": C, "route_seq": str(seq_c_v)})
+          == c0["effective_5xx"])
+    check("other effective gauge back to baseline",
+          metric_value(mtext1, "gateway_route_requests_effective",
+                       {"route": "__other__", "route_seq": "0"})
+          == other0["effective_requests"])
+
+    # ------------------------------------------------------------------ #
+    print("\n[14] void group with unknown ids -> whole-group rejection")
+    _, d3, _, _ = cli.post("/api/report", {"events": [{"path": X, "status": 200}]})
+    v3 = d3["batch_id"]
+    _, stb, _, _ = cli.get("/api/state")
+    unknown_id = stb["ledger"]["batches"] + 1000
+
+    status, dr, _, _ = cli.post("/api/void", {"batch_ids": [v3, unknown_id]})
+    check("mixed valid+unknown -> 400 rejected", status == 400 and dr.get("rejected") is True,
+          f"status={status} {str(dr)[:160]}")
+    check("error mentions 未知", "未知" in (dr.get("error") or ""), dr.get("error", ""))
+    _, sta, _, _ = cli.get("/api/state")
+    check("rejected group deducted nothing",
+          sta["site"]["effective_requests"] == stb["site"]["effective_requests"]
+          and sta["void"]["voided_batches"] == stb["void"]["voided_batches"])
+    check("valid id in rejected group still unvoided",
+          next(b for b in sta["batches"] if b["id"] == v3)["voided"] is False)
+
+    for label, body in [("empty list", {"batch_ids": []}),
+                        ("non-list field", {"batch_ids": 5}),
+                        ("bool id", {"batch_ids": [True]}),
+                        ("zero id", {"batch_ids": [0]}),
+                        ("non-numeric string", {"batch_ids": ["abc"]}),
+                        ("bare non-list body", 7)]:
+        status, dd, _, _ = cli.post("/api/void", body)
+        check(f"invalid void rejected: {label}", status == 400 and not dd.get("ok"),
+              f"status={status} {str(dd)[:120]}")
+
+    status, dd, _, _ = cli.post("/api/void", {"batch_ids": [str(v3)]})
+    check("digit-string id accepted", status == 200 and dd.get("voided") == [v3],
+          str(dd)[:200])
+
+    _, d4, _, _ = cli.post("/api/report", {"events": [{"path": X, "status": 200}]})
+    v4 = d4["batch_id"]
+    _, stc, _, _ = cli.get("/api/state")
+    status, dd, _, _ = cli.post("/api/void", {"batch_ids": [v4, v4]})
+    check("duplicate ids in one group deduct once",
+          status == 200 and dd.get("deducted") == {"requests": 1, "5xx": 0}, str(dd)[:200])
+    _, std, _, _ = cli.get("/api/state")
+    check("duplicate group: voided_requests +1 only",
+          std["void"]["voided_requests"] == stc["void"]["voided_requests"] + 1)
+
+    # ------------------------------------------------------------------ #
+    print("\n[15] remove+re-add path: old batch void hits old seq only")
+    _, d5, _, _ = cli.post("/api/report", {"events": [
+        {"path": A, "status": 200}, {"path": A, "status": 500}]})
+    v5 = d5["batch_id"]
+    check("v5 booked on current A seq", d5["attribution"][0]["seq"] == seq_a_v)
+    cli.post("/api/roster", {"paths": [C]})           # remove A
+    status, dr2, _, _ = cli.post("/api/roster", {"paths": [A, C]})  # re-add A
+    seq_a_new = next(e["seq"] for e in dr2["roster"] if e["path"] == A)
+    check("re-added A gets fresh seq", seq_a_new > seq_a_v, f"{seq_a_new} vs {seq_a_v}")
+    _, d6, _, _ = cli.post("/api/report", {"events": [{"path": A, "status": 200}]})
+    check("new batch uses new seq", d6["attribution"][0]["seq"] == seq_a_new)
+
+    _, stx, _, _ = cli.get("/api/state")
+    old0 = next(s for s in stx["ledger"]["series"] if s["seq"] == seq_a_v)
+    new0 = next(s for s in stx["ledger"]["series"] if s["seq"] == seq_a_new)
+    status, dv5, _, _ = cli.post("/api/void", {"batch_ids": [v5]})
+    check("void old-seq batch 200", status == 200 and dv5.get("ok")
+          and dv5.get("deducted") == {"requests": 2, "5xx": 1}, str(dv5)[:200])
+    _, sty, _, _ = cli.get("/api/state")
+    old1 = next(s for s in sty["ledger"]["series"] if s["seq"] == seq_a_v)
+    new1 = next(s for s in sty["ledger"]["series"] if s["seq"] == seq_a_new)
+    check("old (retired) seq voided +2/+1 along original attribution",
+          old1["voided_requests"] == old0["voided_requests"] + 2
+          and old1["voided_5xx"] == old0["voided_5xx"] + 1, str(old1))
+    check("old seq effective dropped by exactly the batch delta",
+          old1["effective_requests"] == old0["effective_requests"] - 2
+          and old1["effective_5xx"] == old0["effective_5xx"] - 1)
+    check("new seq UNTOUCHED by old batch void",
+          new1["voided_requests"] == 0 and new1["voided_5xx"] == 0
+          and new1["effective_requests"] == new0["effective_requests"] == 1, str(new1))
+    check("site effective dropped by 2/1",
+          sty["site"]["effective_requests"] == stx["site"]["effective_requests"] - 2
+          and sty["site"]["effective_5xx"] == stx["site"]["effective_5xx"] - 1)
+
+    status, _, mtext2, _ = cli.get("/metrics")
+    check("new seq effective gauge exported == 1",
+          metric_value(mtext2, "gateway_route_requests_effective",
+                       {"route": A, "route_seq": str(seq_a_new)}) == 1)
+    check("retired old seq absent from counter export",
+          metric_value(mtext2, "gateway_route_requests_total",
+                       {"route": A, "route_seq": str(seq_a_v)}) is None)
+    check("retired old seq absent from gauge export",
+          metric_value(mtext2, "gateway_route_requests_effective",
+                       {"route": A, "route_seq": str(seq_a_v)}) is None)
+
+    # ------------------------------------------------------------------ #
+    print("\n[16] batch expiry: oldest records evicted, deductions persist")
+    _, ste, _, _ = cli.get("/api/state")
+    retention = ste["void"]["retention"]
+    check("retention is 1000", retention == 1000, str(retention))
+
+    _, d7, _, _ = cli.post("/api/report", {"events": [{"path": X, "status": 500}]})
+    v7 = d7["batch_id"]
+    status, dv7, _, _ = cli.post("/api/void", {"batch_ids": [v7]})
+    check("void v7 (1 req / 1 5xx) before it expires",
+          status == 200 and dv7.get("deducted") == {"requests": 1, "5xx": 1}, str(dv7)[:160])
+    _, d8, _, _ = cli.post("/api/report", {"events": [{"path": X, "status": 200}]})
+    v8 = d8["batch_id"]  # never voided; will also expire
+
+    _, stf, _, _ = cli.get("/api/state")
+    voided_req_total = stf["void"]["voided_requests"]
+    voided_5xx_total = stf["void"]["voided_5xx"]
+    voided_batches_total = stf["void"]["voided_batches"]
+
+    push = retention + 10  # evict v7, v8 and everything older
+
+    def push_one(_idx):
+        s, d, _, _ = cli.post("/api/report", {"events": [{"path": X, "status": 200}]})
+        return s == 200 and d.get("ok")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        push_results = list(pool.map(push_one, range(push)))
+    check(f"pushed {push} tiny batches to force eviction", all(push_results))
+
+    _, stg, _, _ = cli.get("/api/state")
+    check("retained window pinned at retention limit",
+          stg["void"]["retained"] == retention, str(stg["void"]["retained"]))
+    check("v7/v8 expired out of the window",
+          stg["void"]["oldest_retained_id"] > v8,
+          f"oldest={stg['void']['oldest_retained_id']} v8={v8}")
+    check("state batch list capped at 50", len(stg["batches"]) <= 50)
+
+    status, de1, _, _ = cli.post("/api/void", {"batch_ids": [v8]})
+    check("void expired (never-voided) id -> 400", status == 400 and de1.get("rejected") is True,
+          f"status={status}")
+    check("error mentions 过期", "过期" in (de1.get("error") or ""), de1.get("error", ""))
+
+    valid_id = stg["void"]["newest_retained_id"]
+    status, de2, _, _ = cli.post("/api/void", {"batch_ids": [v7, valid_id]})
+    check("mixed expired+valid -> 400 whole group", status == 400 and de2.get("rejected") is True)
+    _, sti, _, _ = cli.get("/api/state")
+    check("valid id in expired-mixed group NOT deducted",
+          sti["void"]["voided_requests"] == stg["void"]["voided_requests"]
+          and next(b for b in sti["batches"] if b["id"] == valid_id)["voided"] is False)
+
+    check("批次过期后已扣减继续生效: void totals survive eviction",
+          sti["void"]["voided_requests"] == voided_req_total
+          and sti["void"]["voided_5xx"] == voided_5xx_total
+          and sti["void"]["voided_batches"] == voided_batches_total,
+          f"{sti['void']} vs {voided_req_total}/{voided_5xx_total}/{voided_batches_total}")
+    check("site effective == gross - voided (deduction persists)",
+          sti["site"]["effective_requests"]
+          == sti["site"]["requests"] - voided_req_total
+          and sti["site"]["effective_5xx"] == sti["site"]["5xx"] - voided_5xx_total)
+    status, _, mtext3, _ = cli.get("/metrics")
+    check("metrics effective gauge == state effective after expiry",
+          metric_value(mtext3, "gateway_site_requests_effective")
+          == sti["site"]["effective_requests"]
+          and metric_value(mtext3, "gateway_site_5xx_effective")
+          == sti["site"]["effective_5xx"])
+
+    # ------------------------------------------------------------------ #
+    print("\n[17] concurrency: report + roster + void + scrape hammer")
+    # The voider books pairs of 1-event batches on a path that is never on
+    # the roster (books to __other__), then voids each pair as one group.
+    # Every group therefore deducts exactly 2 requests / 0 5xx atomically,
+    # so (gross - effective) parity must stay constant in every snapshot.
+    _, _, mtext_par, _ = cli.get("/metrics")
+    site_par = int(metric_value(mtext_par, "gateway_site_requests_total")
+                   - metric_value(mtext_par, "gateway_site_requests_effective")) % 2
+    other_par = int(metric_value(mtext_par, "gateway_route_requests_total",
+                                 {"route": "__other__", "route_seq": "0"})
+                    - metric_value(mtext_par, "gateway_route_requests_effective",
+                                   {"route": "__other__", "route_seq": "0"})) % 2
+    five_xx_const = (metric_value(mtext_par, "gateway_site_5xx_total")
+                     - metric_value(mtext_par, "gateway_site_5xx_effective"))
+
+    cli.post("/api/scrape/start", {"interval": 0.2})
+    stop_at2 = time.time() + 4.0
+    errors2: list[str] = []
+    docs2: list[tuple] = []
+    lock2 = threading.Lock()
+    rng2 = random.Random(7)
+    V = f"{prefix}/voidpair"
+    roster_modes2 = [[A], [A, C], [C], []]  # V is never on the roster
+
+    def reporter2():
+        while time.time() < stop_at2:
+            events = [
+                {"path": rng2.choice([A, C, X]),
+                 "status": rng2.choice([200, 200, 500, 503])}
+                for _ in range(rng2.randint(1, 4))
+            ]
+            status, data, _, _ = cli.post("/api/report", {"events": events})
+            if status != 200 or not data.get("ok"):
+                with lock2:
+                    errors2.append(f"report {status}: {str(data)[:120]}")
+            time.sleep(0.01)
+
+    def roster_changer2():
+        i = 0
+        while time.time() < stop_at2:
+            status, data, _, _ = cli.post(
+                "/api/roster", {"paths": roster_modes2[i % len(roster_modes2)]})
+            i += 1
+            if status != 200 or not data.get("ok"):
+                with lock2:
+                    errors2.append(f"roster {status}: {str(data)[:120]}")
+            time.sleep(0.05)
+
+    def voider():
+        while time.time() < stop_at2:
+            s1, r1, _, _ = cli.post("/api/report", {"events": [{"path": V, "status": 200}]})
+            s2, r2, _, _ = cli.post("/api/report", {"events": [{"path": V, "status": 200}]})
+            if s1 != 200 or s2 != 200:
+                with lock2:
+                    errors2.append(f"voider report {s1}/{s2}")
+                continue
+            sv, dvv, _, _ = cli.post(
+                "/api/void", {"batch_ids": [r1["batch_id"], r2["batch_id"]]})
+            if sv != 200 or not dvv.get("ok") \
+                    or dvv.get("deducted", {}).get("requests") != 2:
+                with lock2:
+                    errors2.append(f"void {sv}: {str(dvv)[:120]}")
+            time.sleep(0.02)
+
+    def metrics_hammer2():
+        while time.time() < stop_at2:
+            status, _j, text, headers = cli.get("/metrics")
+            if status != 200:
+                with lock2:
+                    errors2.append(f"metrics status {status}")
+                continue
+            try:
+                doc = (
+                    metric_value(text, "gateway_site_requests_total"),
+                    metric_value(text, "gateway_site_requests_effective"),
+                    metric_value(text, "gateway_site_5xx_total"),
+                    metric_value(text, "gateway_site_5xx_effective"),
+                    metric_value(text, "gateway_route_requests_total",
+                                 {"route": "__other__", "route_seq": "0"}),
+                    metric_value(text, "gateway_route_requests_effective",
+                                 {"route": "__other__", "route_seq": "0"}),
+                    headers.get("X-Roster-Generation"),
+                    metric_value(text, "gateway_roster_generation"),
+                )
+                with lock2:
+                    docs2.append(doc)
+            except Exception as exc:
+                with lock2:
+                    errors2.append(f"parse: {type(exc).__name__}: {exc}")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(reporter2), pool.submit(roster_changer2),
+                pool.submit(voider), pool.submit(metrics_hammer2)]
+        for f in futs:
+            f.result()
+    cli.post("/api/scrape/pause")
+
+    check("void concurrency produced no API errors", not errors2,
+          "; ".join(errors2[:5]))
+    check("hammer captured many docs", len(docs2) > 20, f"docs={len(docs2)}")
+    bad_range = [d for d in docs2
+                 if not (0 <= d[1] <= d[0] and 0 <= d[3] <= d[2] and 0 <= d[5] <= d[4])]
+    check("every doc: 0 <= effective <= gross", not bad_range, str(bad_range[:2]))
+    bad_gen = [d for d in docs2 if d[6] is None or d[7] is None or float(d[6]) != d[7]]
+    check("every doc: header gen == body gen", not bad_gen, str(bad_gen[:2]))
+    bad_par = [d for d in docs2
+               if int(d[0] - d[1]) % 2 != site_par or int(d[4] - d[5]) % 2 != other_par]
+    check("group deduction atomic: (gross-effective) parity constant",
+          not bad_par, f"bad={len(bad_par)} e.g. {bad_par[:2]}")
+    bad_5xx = [d for d in docs2 if (d[2] - d[3]) != five_xx_const]
+    check("5xx gross-effective constant (voider deducts 0 5xx)",
+          not bad_5xx, f"bad={len(bad_5xx)}")
+
+    # Quiescent final cross-check including effective values.
+    status, data, _, _ = cli.post("/api/scrape/once")
+    _, stz, _, _ = cli.get("/api/state")
+    rp2 = data["result"]["parsed"]
+    check("final scrape matches state (gross + effective)",
+          rp2["site_requests"] == stz["site"]["requests"]
+          and rp2["site_5xx"] == stz["site"]["5xx"]
+          and rp2["site_requests_effective"] == stz["site"]["effective_requests"]
+          and rp2["site_5xx_effective"] == stz["site"]["effective_5xx"],
+          f"scrape={rp2['site_requests']}/{rp2['site_requests_effective']} "
+          f"state={stz['site']['requests']}/{stz['site']['effective_requests']}")
     cli.post("/api/scrape/pause")
 
     print("\n" + "=" * 64)

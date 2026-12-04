@@ -79,10 +79,12 @@ code {
   padding: 16px 18px;
 }
 .stat-warn { border-color: rgba(255, 180, 84, 0.45); }
+.stat-ok { border-color: rgba(61, 220, 151, 0.4); }
 .stat-label { color: var(--muted); font-size: 12.5px; margin-bottom: 8px; line-height: 1.5; }
 .stat-label code { font-size: 11px; }
 .stat-value { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .stat-warn .stat-value { color: var(--warn); }
+.stat-ok .stat-value { color: var(--ok); }
 .stat-unit { font-size: 14px; color: var(--muted); font-weight: 400; margin-left: 6px; }
 .gen-badge {
   display: inline-block; margin-left: 10px; font-size: 12px; font-weight: 600;
@@ -183,7 +185,25 @@ details.raw-batch summary { cursor: pointer; color: var(--muted); font-size: 13p
 .seq-tag.new { background: rgba(255, 180, 84, 0.14); color: var(--warn); border-color: rgba(255, 180, 84, 0.4); }
 .tag-continue { color: var(--accent-2); font-size: 12px; }
 .tag-new { color: var(--warn); font-size: 12px; }
+.tag-live { color: var(--ok); font-size: 12px; font-weight: 600; }
+.tag-voided { color: var(--danger); font-size: 12px; font-weight: 600; }
+.eff-changed { color: var(--warn); font-weight: 700; }
 .empty { text-align: center; color: var(--muted); padding: 22px !important; }
+
+.void-form { display: flex; gap: 8px; align-items: center; }
+.void-form input { flex: 1; min-width: 0; }
+.void-stats {
+  margin-top: 10px; font-size: 12.5px; color: var(--muted); line-height: 1.7;
+  background: #0d1526; border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 12px;
+}
+.void-stats strong { color: var(--text); }
+.batch-id { font-family: var(--mono); color: var(--accent); font-weight: 700; }
+.attr-cell {
+  font-family: var(--mono); font-size: 11.5px; color: #b9d6ff;
+  max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.btn-pick { padding: 3px 10px; font-size: 12px; }
 
 .scrape-state { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); }
 .scrape-controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; margin: 12px 0; }

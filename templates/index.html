@@ -24,15 +24,23 @@
   <!-- 全站概览 -->
   <section class="stat-grid" aria-label="全站指标">
     <div class="stat-card">
-      <div class="stat-label">全站请求总数 <code>gateway_site_requests_total</code></div>
+      <div class="stat-label">全站请求总数（接收量）<code>gateway_site_requests_total</code></div>
       <div class="stat-value" id="stat-site-req">–</div>
     </div>
+    <div class="stat-card stat-ok">
+      <div class="stat-label">全站有效请求（扣除作废）<code>gateway_site_requests_effective</code></div>
+      <div class="stat-value" id="stat-site-req-eff">–</div>
+    </div>
     <div class="stat-card stat-warn">
-      <div class="stat-label">全站 5xx 总数 <code>gateway_site_5xx_total</code></div>
+      <div class="stat-label">全站 5xx 总数（接收量）<code>gateway_site_5xx_total</code></div>
       <div class="stat-value" id="stat-site-5xx">–</div>
     </div>
+    <div class="stat-card stat-ok">
+      <div class="stat-label">全站有效 5xx（扣除作废）<code>gateway_site_5xx_effective</code></div>
+      <div class="stat-value" id="stat-site-5xx-eff">–</div>
+    </div>
     <div class="stat-card">
-      <div class="stat-label">5xx 占比（累计）</div>
+      <div class="stat-label">5xx 占比（有效 / 接收）</div>
       <div class="stat-value" id="stat-5xx-rate">–</div>
     </div>
     <div class="stat-card">
@@ -100,16 +108,49 @@
         <div class="table-wrap">
           <table class="data-table" id="roster-table">
             <thead>
-              <tr><th>#</th><th>路径 route</th><th>序列 route_seq</th><th>请求</th><th>5xx</th><th>序列说明</th></tr>
+              <tr><th>#</th><th>路径 route</th><th>序列 route_seq</th><th>请求</th><th>5xx</th><th>有效请求</th><th>有效 5xx</th><th>序列说明</th></tr>
             </thead>
             <tbody id="roster-tbody">
-              <tr><td colspan="6" class="empty">名单为空：所有上报路径都归入 <code>__other__</code></td></tr>
+              <tr><td colspan="8" class="empty">名单为空：所有上报路径都归入 <code>__other__</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="footnote" id="other-line"></p>
+        <p class="footnote">
+          规则：换名单时全站总计、<code>__other__</code> 以及仍在名单内路径的计数继续累加；
+          新加入路径从 0 开始；路径移出后再加入会分配<strong>新的 route_seq</strong>，与旧序列可区分。
+          「有效」列为接收量减去已作废批次按当初归属的扣减（与 <code>*_effective</code> gauge 一致）。
+        </p>
+      </section>
+
+      <!-- 批次台账与作废 -->
+      <section class="card" id="void-card">
+        <div class="card-head">
+          <h2>③ 批次台账与误报作废</h2>
+          <span class="hint">仅保留本进程最近 <code id="void-retention">1000</code> 个成功批次的作废明细；过期或未知编号整组拒绝，重复作废只扣一次</span>
+        </div>
+
+        <div class="void-form">
+          <input id="void-ids" type="text" placeholder="输入一组批次号（逗号 / 空格 / 换行分隔），如 12, 13, 14" autocomplete="off">
+          <button class="btn btn-warn" id="void-submit">作废这组批次</button>
+        </div>
+        <div id="void-feedback" class="feedback" hidden></div>
+        <div class="void-stats" id="void-stats">–</div>
+
+        <div class="table-wrap">
+          <table class="data-table" id="batch-table">
+            <thead>
+              <tr><th>批次号</th><th>入账时间</th><th>笔数</th><th>入账 gen</th><th>归属明细</th><th>状态</th><th></th></tr>
+            </thead>
+            <tbody id="batch-tbody">
+              <tr><td colspan="7" class="empty">暂无批次：先在上方「①」上报几批数据</td></tr>
             </tbody>
           </table>
         </div>
         <p class="footnote">
-          规则：换名单时全站总计、<code>__other__</code> 以及仍在名单内路径的计数继续累加；
-          新加入路径从 0 开始；路径移出后再加入会分配<strong>新的 route_seq</strong>，与旧序列可区分。
+          规则：作废按<strong>当初入账的归属</strong>逐桶扣减（全站 / 明细序列 / <code>__other__</code>），整组同时生效；
+          路径移出再加入后，旧批次的作废只影响旧序列，不影响新序列；批次过期后，已扣减的量继续生效。
+          原有 counter 仍记录接收量，有效值见 <code>*_effective</code> gauge 与上方有效卡片。
         </p>
       </section>
 
@@ -120,7 +161,7 @@
       <!-- 真实抓取 -->
       <section class="card" id="scrape-card">
         <div class="card-head">
-          <h2>③ 真实 /metrics 抓取</h2>
+          <h2>④ 真实 /metrics 抓取</h2>
           <span class="scrape-state" id="scrape-state"><span class="dot dot-muted"></span><span id="scrape-state-text">idle</span></span>
         </div>
         <p class="hint">后端对本服务的 <code>/metrics</code> 发起真实 HTTP GET；同一份抓取里的名单与计数来自服务端同一快照时点。抓取期间仍可上报、换名单。</p>
@@ -155,10 +196,12 @@
       <section class="card">
         <div class="card-head"><h2>Prometheus 指标与告警</h2></div>
         <ul class="metric-list">
-          <li><code>gateway_site_requests_total</code><span>全站请求总数（无标签）</span></li>
-          <li><code>gateway_site_5xx_total</code><span>全站 5xx 总数（无标签）</span></li>
-          <li><code>gateway_route_requests_total{route,route_seq}</code><span>名单内路径 + <code>__other__</code></span></li>
-          <li><code>gateway_route_5xx_total{route,route_seq}</code><span>对应 5xx 计数</span></li>
+          <li><code>gateway_site_requests_total</code><span>全站请求总数（无标签，接收量）</span></li>
+          <li><code>gateway_site_5xx_total</code><span>全站 5xx 总数（无标签，接收量）</span></li>
+          <li><code>gateway_site_requests_effective</code> / <code>gateway_site_5xx_effective</code><span>全站有效请求 / 5xx（gauge，扣除已作废批次，供事故复盘）</span></li>
+          <li><code>gateway_route_requests_total{route,route_seq}</code><span>名单内路径 + <code>__other__</code>（接收量）</span></li>
+          <li><code>gateway_route_5xx_total{route,route_seq}</code><span>对应 5xx 计数（接收量）</span></li>
+          <li><code>gateway_route_requests_effective</code> / <code>gateway_route_5xx_effective</code><span>当前名单 + <code>__other__</code> 的有效计数（gauge）</span></li>
           <li><code>gateway_roster_size</code> / <code>gateway_roster_generation</code><span>名单条数 / 换表代次</span></li>
         </ul>
         <pre class="promql"># 全站请求速率

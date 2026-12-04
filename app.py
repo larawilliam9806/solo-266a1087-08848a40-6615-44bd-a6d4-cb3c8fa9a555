@@ -15,7 +15,13 @@ from flask import Flask, jsonify, render_template, request, Response
 
 from metrics_render import METRICS_CONTENT_TYPE, render_metrics
 from scrape import ScrapeManager
-from store import BatchError, MetricsStore, RosterError
+from store import (
+    DEFAULT_BATCH_RETENTION,
+    BatchError,
+    MetricsStore,
+    RosterError,
+    VoidError,
+)
 
 
 def create_app() -> Flask:
@@ -24,11 +30,28 @@ def create_app() -> Flask:
     # Generous ceiling: a max-size batch (10k events) is well under 8 MiB.
     app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 
-    store = MetricsStore()
+    # Void details are kept for the most recent N successful batches only.
+    try:
+        batch_retention = int(
+            os.environ.get("BATCH_RETENTION", str(DEFAULT_BATCH_RETENTION))
+        )
+    except ValueError:
+        batch_retention = DEFAULT_BATCH_RETENTION
+    store = MetricsStore(batch_retention=max(1, batch_retention))
 
     port = int(os.environ.get("PORT", "8000"))
     default_scrape_url = f"http://127.0.0.1:{port}/metrics"
-    scrape_url = os.environ.get("SCRAPE_BASE_URL", default_scrape_url)
+    # SCRAPE_BASE_URL is a base (scheme://host:port); the metrics path is
+    # appended unless the value already ends with it.
+    scrape_base = os.environ.get("SCRAPE_BASE_URL", "").rstrip("/")
+    if scrape_base:
+        scrape_url = (
+            scrape_base
+            if scrape_base.endswith("/metrics")
+            else scrape_base + "/metrics"
+        )
+    else:
+        scrape_url = default_scrape_url
     scrape_interval = float(os.environ.get("SCRAPE_INTERVAL", "2"))
     scraper = ScrapeManager(scrape_url, interval=scrape_interval)
 
@@ -85,6 +108,35 @@ def create_app() -> Flask:
             result = store.apply_batch(events)
         except BatchError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, **result})
+
+    @app.post("/api/void")
+    def api_void():
+        """Void a group of mis-reported batches by id (load-test cleanup).
+
+        Accepted bodies:
+          {"batch_ids": [12, 13, 14]}
+          [12, 13, 14]
+
+        Any expired or unknown id rejects the WHOLE group (nothing is
+        deducted); re-voiding an already voided batch is an idempotent
+        no-op.  Deductions follow each batch's original attribution.
+        """
+        body = request.get_json(silent=True)
+        if body is None:
+            return jsonify(
+                {"ok": False, "error": "请求体必须是 JSON（Content-Type: application/json）"}
+            ), 400
+        if isinstance(body, dict) and "batch_ids" in body:
+            ids = body["batch_ids"]
+        else:
+            ids = body
+        try:
+            result = store.void_batches(ids)
+        except VoidError as exc:
+            return jsonify(
+                {"ok": False, "rejected": True, "error": str(exc)}
+            ), 400
         return jsonify({"ok": True, **result})
 
     @app.post("/api/roster")

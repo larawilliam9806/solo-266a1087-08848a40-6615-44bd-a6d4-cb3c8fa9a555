@@ -12,6 +12,8 @@ services:
       PORT: "8000"
       SCRAPE_BASE_URL: "http://127.0.0.1:8000"
       SCRAPE_INTERVAL: "2"
+      # Void details are kept for the most recent N successful batches.
+      BATCH_RETENTION: "1000"
     restart: unless-stopped
     # The image defines a HEALTHCHECK; keep a compose-level one explicit too.
     healthcheck:

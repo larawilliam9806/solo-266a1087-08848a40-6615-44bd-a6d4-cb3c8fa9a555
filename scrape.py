@@ -35,6 +35,8 @@ def parse_exposition(raw: str) -> dict[str, Any]:
         "parser_available": HAVE_PROM_PARSER,
         "site_requests": None,
         "site_5xx": None,
+        "site_requests_effective": None,
+        "site_5xx_effective": None,
         "roster_generation": None,
         "roster_size": None,
         "snapshot_timestamp": None,
@@ -43,6 +45,12 @@ def parse_exposition(raw: str) -> dict[str, Any]:
     }
     if not HAVE_PROM_PARSER:
         return parsed
+
+    # Effective per-route gauges are paired into the routes list after the
+    # loop, so document order (counter family before gauge family) is not
+    # assumed.
+    eff_requests: dict[tuple[str, int], float] = {}
+    eff_5xx: dict[tuple[str, int], float] = {}
 
     for family in text_string_to_metric_families(raw):
         for sample in family.samples:
@@ -54,6 +62,10 @@ def parse_exposition(raw: str) -> dict[str, Any]:
                 parsed["site_requests"] = sample.value
             elif sample.name == "gateway_site_5xx_total" and not labels:
                 parsed["site_5xx"] = sample.value
+            elif sample.name == "gateway_site_requests_effective" and not labels:
+                parsed["site_requests_effective"] = sample.value
+            elif sample.name == "gateway_site_5xx_effective" and not labels:
+                parsed["site_5xx_effective"] = sample.value
             elif sample.name == "gateway_roster_generation":
                 parsed["roster_generation"] = int(sample.value)
             elif sample.name == "gateway_roster_size":
@@ -67,6 +79,8 @@ def parse_exposition(raw: str) -> dict[str, Any]:
                         "route_seq": int(labels.get("route_seq", "0")),
                         "requests": sample.value,
                         "5xx": None,
+                        "effective_requests": None,
+                        "effective_5xx": None,
                     }
                 )
             elif sample.name == "gateway_route_5xx_total":
@@ -77,6 +91,21 @@ def parse_exposition(raw: str) -> dict[str, Any]:
                         == int(labels.get("route_seq", "0"))
                     ):
                         route["5xx"] = sample.value
+            elif sample.name == "gateway_route_requests_effective":
+                eff_requests[
+                    (labels.get("route"), int(labels.get("route_seq", "0")))
+                ] = sample.value
+            elif sample.name == "gateway_route_5xx_effective":
+                eff_5xx[
+                    (labels.get("route"), int(labels.get("route_seq", "0")))
+                ] = sample.value
+
+    for route in parsed["routes"]:
+        key = (route["route"], route["route_seq"])
+        if key in eff_requests:
+            route["effective_requests"] = eff_requests[key]
+        if key in eff_5xx:
+            route["effective_5xx"] = eff_5xx[key]
     return parsed
 
 
@@ -97,6 +126,8 @@ def summarize_result(result: dict[str, Any]) -> dict[str, Any]:
         "roster_size": parsed.get("roster_size"),
         "site_requests": parsed.get("site_requests"),
         "site_5xx": parsed.get("site_5xx"),
+        "site_requests_effective": parsed.get("site_requests_effective"),
+        "site_5xx_effective": parsed.get("site_5xx_effective"),
         "routes": parsed.get("routes", []),
         "error": result.get("error"),
     }
